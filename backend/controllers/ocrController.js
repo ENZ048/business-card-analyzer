@@ -369,9 +369,9 @@ function extractWebsites(text) {
     // Links with a scheme
     { regex: /https?:\/\/[^\s<>"']+/gi },
     // Links starting with www.
-    { regex: /\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[/?#][^\s<>"']*)?/gi },
-    // Bare domains (with subdomains) on a known TLD, with an optional path
-    { regex: new RegExp(`\\b(?:[a-zA-Z0-9][a-zA-Z0-9-]*\\.)+(?:${TLDS})\\b(?:[/?#][^\\s<>"']*)?`, "gi") },
+    { regex: /\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d{1,5})?(?:[/?#][^\s<>"']*)?/gi },
+    // Bare domains (with subdomains) on a known TLD, with an optional port and path
+    { regex: new RegExp(`\\b(?:[a-zA-Z0-9][a-zA-Z0-9-]*\\.)+(?:${TLDS})\\b(?::\\d{1,5})?(?:[/?#][^\\s<>"']*)?`, "gi") },
     // "Website: acme.in" style labels
     { regex: /(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi, group: 1 },
     // Email domains (companies often use their website domain for email)
@@ -383,8 +383,7 @@ function extractWebsites(text) {
     for (const match of text.matchAll(regex)) {
       let link = group ? match[group] : match[0];
       const start = match.index + (group ? match[0].lastIndexOf(link) : 0);
-      // Sentence punctuation after a link isn't part of it
-      link = link.replace(/[.,;:!?)\]}'"]+$/, "");
+      link = trimTrailingPunctuation(link);
       found.push({ link, start, end: start + link.length });
     }
   }
@@ -412,6 +411,23 @@ function extractWebsites(text) {
   });
 }
 
+// Sentence punctuation after a link isn't part of it. A closing bracket is only
+// trimmed when unmatched, so /Locations_(West) keeps its ")".
+function trimTrailingPunctuation(link) {
+  const OPENING = { ")": "(", "]": "[", "}": "{" };
+  let out = link;
+  for (;;) {
+    const last = out.slice(-1);
+    if (/[.,;:!?'"]/.test(last)) {
+      out = out.slice(0, -1);
+    } else if (OPENING[last] && out.split(last).length > out.split(OPENING[last]).length) {
+      out = out.slice(0, -1); // more closing than opening brackets
+    } else {
+      return out;
+    }
+  }
+}
+
 // Normalize a card's website links and drop duplicates (see utils/websiteId). A
 // link written without a scheme is dropped when the same link also appears with
 // one, so a printed http:// link doesn't gain an invented https:// twin.
@@ -419,10 +435,12 @@ function normalizeWebsiteList(rawUrls) {
   const links = ensureArray(rawUrls)
     .map((raw) => ({ url: normalizeWebsite(String(raw || "")), hasScheme: /^\s*https?:\/\//i.test(String(raw || "")) }))
     .filter((link) => link.url);
-  const withoutScheme = (url) => url.replace(/^https?:\/\//i, "");
-  const schemed = new Set(links.filter((link) => link.hasScheme).map((link) => withoutScheme(link.url)));
+  // Same page apart from the scheme, compared by page identity (so a tracking
+  // tag on one copy doesn't make them look different)
+  const pageKey = (url) => (websiteId(url) || url).replace(/^https?:\/\//i, "");
+  const schemed = new Set(links.filter((link) => link.hasScheme).map((link) => pageKey(link.url)));
   return deduplicateWebsites(
-    links.filter((link) => link.hasScheme || !schemed.has(withoutScheme(link.url))).map((link) => link.url)
+    links.filter((link) => link.hasScheme || !schemed.has(pageKey(link.url))).map((link) => link.url)
   );
 }
 
