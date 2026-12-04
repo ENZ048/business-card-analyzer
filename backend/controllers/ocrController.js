@@ -186,8 +186,25 @@ const SHARED_PLATFORM_HOSTS = [
   "youtube.com", "wa.me", "whatsapp.com", "t.me", "linktr.ee", "google.com", "goo.gl", "bit.ly",
 ];
 
-// Query parameters that only track a click and never identify the page
-const TRACKING_PARAMS = ["fbclid", "gclid", "igshid", "igsh", "si", "ref", "mibextid"];
+// Ad-click ids that never identify a page on any site (plus every utm_* tag)
+const GLOBAL_TRACKING_PARAMS = ["fbclid", "gclid"];
+
+// Share tags that are only tracking on their own platform; elsewhere a parameter
+// like ref= or si= can identify the page (e.g. a directory's branch listing)
+const PLATFORM_TRACKING_PARAMS = {
+  "facebook.com": ["ref", "mibextid"],
+  "fb.com": ["ref", "mibextid"],
+  "instagram.com": ["igsh", "igshid"],
+  "youtube.com": ["si", "feature"],
+  "youtu.be": ["si", "feature"],
+};
+
+function isTrackingParam(host, key) {
+  const name = key.toLowerCase();
+  return name.startsWith("utm_") ||
+    GLOBAL_TRACKING_PARAMS.includes(name) ||
+    (PLATFORM_TRACKING_PARAMS[host] || []).includes(name);
+}
 
 // Website identifiers for matching: host + path + identifying query parameters, so
 // different profiles on a shared platform stay distinct, e.g.
@@ -208,11 +225,12 @@ function websiteId(url) {
   if (!host.includes(".") || GENERIC_DOMAINS.includes(host)) return "";
 
   const pagePath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
-  const query = [...parsed.searchParams]
-    .filter(([key]) => !/^utm_/i.test(key) && !TRACKING_PARAMS.includes(key.toLowerCase()))
-    .map(([key, value]) => `${key.toLowerCase()}=${value.toLowerCase()}`)
-    .sort()
-    .join("&");
+  const kept = [...parsed.searchParams]
+    .filter(([key]) => !isTrackingParam(host, key))
+    .map(([key, value]) => [key.toLowerCase(), value.toLowerCase()])
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  // URLSearchParams re-encodes values, so an escaped "&" stays part of its value
+  const query = new URLSearchParams(kept).toString();
 
   // A bare shared-platform host ("instagram.com") identifies no business
   if (!pagePath && !query && SHARED_PLATFORM_HOSTS.includes(host)) return "";
