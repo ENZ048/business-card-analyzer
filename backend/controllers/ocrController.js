@@ -75,26 +75,40 @@ function mergeParsedCards(cards) {
     return linked.some((j, x) => linked.slice(x + 1).some((k) => !consistent[j][k]));
   });
 
-  const merged = [];
-  const processed = new Set();
-
-  for (let i = 0; i < cards.length; i++) {
-    if (processed.has(i)) continue;
-    processed.add(i);
-    const group = [i];
-
-    if (!ambiguous[i]) {
-      for (let j = i + 1; j < cards.length; j++) {
-        if (processed.has(j) || ambiguous[j] || !matches[i][j]) continue;
-        // Every card in a record must be consistent with every other one
-        if (!group.every((g) => consistent[g][j])) continue;
-        group.push(j);
-        processed.add(j);
+  // Group the cards connected by matches through any member (so the result doesn't
+  // depend on upload order), leaving ambiguous cards out of every group.
+  const groupOf = new Array(cards.length).fill(-1);
+  const groups = [];
+  for (let start = 0; start < cards.length; start++) {
+    if (groupOf[start] !== -1) continue;
+    const group = [start];
+    groupOf[start] = groups.length;
+    if (!ambiguous[start]) {
+      for (let x = 0; x < group.length; x++) {
+        for (let j = 0; j < cards.length; j++) {
+          if (groupOf[j] === -1 && !ambiguous[j] && matches[group[x]][j]) {
+            groupOf[j] = groups.length;
+            group.push(j);
+          }
+        }
       }
     }
-
-    merged.push(group.length > 1 ? mergeMultipleCards(group.map((g) => cards[g])) : cards[i]);
+    groups.push(group.sort((a, b) => a - b));
   }
+
+  // A group becomes one record only if every pair of its cards is consistent;
+  // otherwise its cards stay separate rather than guessing how to split them.
+  // Records keep the upload order of their first card.
+  const records = [];
+  for (const group of groups) {
+    const allConsistent = group.every((a, x) => group.slice(x + 1).every((b) => consistent[a][b]));
+    if (group.length > 1 && allConsistent) {
+      records.push({ order: group[0], card: mergeMultipleCards(group.map((g) => cards[g])) });
+    } else {
+      group.forEach((g) => records.push({ order: g, card: cards[g] }));
+    }
+  }
+  const merged = records.sort((a, b) => a.order - b.order).map((r) => r.card);
 
   return merged;
 }
@@ -120,7 +134,8 @@ function areCardsDuplicate(card1, card2) {
   const sameCompanySharedPhone = Boolean(company1) &&
     company1 === meaningfulValue(card2.company) &&
     phoneMatch &&
-    namesCompatible;
+    namesCompatible &&
+    !emailsConflict(card1, card2); // different emails: different people at one office
 
   // Same website with nothing contradicting it: the front and back of one card
   // where only the website appears on both sides. Cards listing different phones
@@ -154,10 +169,15 @@ function namesConflict(a, b) {
   return Boolean(name1 && name2 && name1 !== name2);
 }
 
+// Both cards list emails and have none in common
+function emailsConflict(a, b) {
+  return a.emails?.length > 0 && b.emails?.length > 0 && !sharesEmail(a, b);
+}
+
 // Both cards list phones (or emails) and have none in common
 function contactsConflict(a, b) {
   return (a.phones?.length > 0 && b.phones?.length > 0 && !sharesPhone(a, b)) ||
-         (a.emails?.length > 0 && b.emails?.length > 0 && !sharesEmail(a, b));
+         emailsConflict(a, b);
 }
 
 // Hosts where the bare domain identifies no business; only a profile path does
@@ -166,18 +186,37 @@ const SHARED_PLATFORM_HOSTS = [
   "youtube.com", "wa.me", "whatsapp.com", "t.me", "linktr.ee", "google.com", "goo.gl", "bit.ly",
 ];
 
-// Website identifiers for matching: host + path, so different profiles on a shared
-// platform stay distinct, e.g. "https://www.Instagram.com/AcmeFoods/" -> "instagram.com/acmefoods"
+// Query parameters that only track a click and never identify the page
+const TRACKING_PARAMS = ["fbclid", "gclid", "igshid", "igsh", "si", "ref", "mibextid"];
+
+// Website identifiers for matching: host + path + identifying query parameters, so
+// different profiles on a shared platform stay distinct, e.g.
+// "https://m.facebook.com/profile.php?id=100&fbclid=x" -> "facebook.com/profile.php?id=100"
 function websiteIds(card) {
-  return ensureArray(card.websites)
-    .map((url) => String(url).trim().toLowerCase()
-      .replace(/^https?:\/\//, "").replace(/^www\./, "")
-      .split(/[?#]/)[0].replace(/\/+$/, ""))
-    .filter((id) => {
-      const host = id.split("/")[0];
-      if (!host || GENERIC_DOMAINS.includes(host)) return false;
-      return id.includes("/") || !SHARED_PLATFORM_HOSTS.includes(host);
-    });
+  return ensureArray(card.websites).map(websiteId).filter(Boolean);
+}
+
+function websiteId(url) {
+  const raw = String(url || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+  } catch {
+    return "";
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^(www|m)\./, "");
+  if (!host.includes(".") || GENERIC_DOMAINS.includes(host)) return "";
+
+  const pagePath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
+  const query = [...parsed.searchParams]
+    .filter(([key]) => !/^utm_/i.test(key) && !TRACKING_PARAMS.includes(key.toLowerCase()))
+    .map(([key, value]) => `${key.toLowerCase()}=${value.toLowerCase()}`)
+    .sort()
+    .join("&");
+
+  // A bare shared-platform host ("instagram.com") identifies no business
+  if (!pagePath && !query && SHARED_PLATFORM_HOSTS.includes(host)) return "";
+  return host + pagePath + (query ? `?${query}` : "");
 }
 
 // Letters and digits in any script (\p{M} keeps combining marks such as
@@ -765,6 +804,17 @@ async function processInBatches(items, batchSize, fn) {
 }
 
 // ---------- Enhanced GPT Parsing with Better Website Extraction ----------
+// Error safe to log when card content must stay out of logs: its type and HTTP status
+// and stack frames, but not its message (e.g. JSON.parse errors quote the input)
+function withoutErrorContent(err) {
+  const name = err?.name || "Error";
+  const safe = new Error(`${name}${err?.status ? ` (HTTP ${err.status})` : ""} - details withheld`);
+  safe.name = name;
+  const frames = String(err?.stack || "").split("\n").filter((line) => /^\s+at /.test(line));
+  safe.stack = [`${name}: ${safe.message}`, ...frames].join("\n");
+  return safe;
+}
+
 // Log fields that carry no card content: no OCR text, prompts or parsed contact details
 function withoutCardContent(data) {
   if (!data) return data;
@@ -780,9 +830,12 @@ function withoutCardContent(data) {
   };
 }
 
-// redactLogs: log only metadata for each batch (no OCR text or parsed contact details)
-async function parseCardsWithGPT(cards, batchSize = 5, { redactLogs = false } = {}) {
+// redactLogs: log only metadata for each batch and only the type of any error
+//   (no OCR text, prompts or parsed contact details)
+// mergeDuplicates: false when the caller merges these cards together with others
+async function parseCardsWithGPT(cards, batchSize = 5, { redactLogs = false, mergeDuplicates = true } = {}) {
   const logData = redactLogs ? withoutCardContent : (data) => data;
+  const logError = redactLogs ? withoutErrorContent : (err) => err;
   const startTime = Date.now();
   
   // Log the overall parsing request
@@ -951,10 +1004,10 @@ Return valid JSON only:`;
         
       } catch (err) {
         const batchProcessingTime = Date.now() - batchStartTime;
-        console.error(`GPT Error in batch ${batchIndex}:`, err.message);
+        console.error(`GPT Error in batch ${batchIndex}:`, logError(err).message);
         
         // Log the error
-        llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, err, logData(requestData));
+        llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, logError(err), logData(requestData));
         
         // Retry once with simpler prompt
         try {
@@ -994,10 +1047,10 @@ ${batch.map((card, idx) => `Card ${idx + 1}: ${card.text}`).join('\n\n')}`;
           return retryCards.map((r, i) => normalizeCard(r, batch[i], offset + i + 1));
         } catch (retryErr) {
           const retryProcessingTime = Date.now() - batchStartTime;
-          console.error("GPT retry failed:", retryErr);
+          console.error("GPT retry failed:", logError(retryErr));
           
           // Log the retry error
-          llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, retryErr, logData(requestData));
+          llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, logError(retryErr), logData(requestData));
           
           return batch.map((c, i) => fallbackParse(c, offset + i + 1));
         }
@@ -1007,7 +1060,7 @@ ${batch.map((card, idx) => `Card ${idx + 1}: ${card.text}`).join('\n\n')}`;
 
   const totalProcessingTime = Date.now() - startTime;
   const flatResults = results.flat();
-  const mergedResults = mergeParsedCards(flatResults);
+  const mergedResults = mergeDuplicates ? mergeParsedCards(flatResults) : flatResults;
 
   // Log the overall parsing response
   llmLogger.logResponse('ocrController', 'parseCardsWithGPT', {
@@ -1119,7 +1172,7 @@ async function readCardsWithLegacy(imageGroups) {
       console.error("Legacy OCR fallback failed:", err.message);
     }
   }
-  const cards = pairedCards.length > 0 ? await parseCardsWithGPT(pairedCards, 5, { redactLogs: true }) : [];
+  const cards = pairedCards.length > 0 ? await parseCardsWithGPT(pairedCards, 5, { redactLogs: true, mergeDuplicates: false }) : [];
   return { cards, processed: pairedCards.length };
 }
 

@@ -103,7 +103,13 @@ async function extractCard(imagePaths) {
     }
     const textBlock = response.content.find((block) => block.type === "text");
     if (!textBlock) throw new Error("Claude returned no card data");
-    const card = JSON.parse(textBlock.text);
+    let card;
+    try {
+      card = JSON.parse(textBlock.text);
+    } catch {
+      // Not the parse error itself: its message quotes the card text
+      throw new Error("Claude returned malformed card data");
+    }
 
     // Metadata only: the card itself holds personal contact details
     llmLogger.logResponse("claudeCardService", fnName, {
