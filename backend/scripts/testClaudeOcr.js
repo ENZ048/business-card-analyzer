@@ -23,9 +23,9 @@ const { readCardsWithClaude, validateAndScoreCard } = require("../controllers/oc
     process.exit(1);
   }
 
-  const images = fs.readdirSync(dir).filter((f) => /\.(jpe?g|png|webp)$/i.test(f)).sort();
+  const images = fs.readdirSync(dir).filter((f) => /\.(jpe?g|png|gif|bmp|webp)$/i.test(f)).sort();
   if (images.length === 0) {
-    console.error(`No .jpg/.png/.webp images in ${dir}`);
+    console.error(`No .jpg/.png/.gif/.bmp/.webp images in ${dir}`);
     process.exit(1);
   }
 
@@ -53,7 +53,7 @@ const { readCardsWithClaude, validateAndScoreCard } = require("../controllers/oc
   }
 
   const cards = result.cards.map(validateAndScoreCard);
-  console.log(`\n${images.length} photo(s) -> ${cards.length} card(s) in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
+  console.log(`\n${images.length} photo(s) -> ${result.processed} read -> ${cards.length} card(s) after merging duplicates, in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
   for (const c of cards) {
     console.log(
       `${c.isValid ? "✅" : "❌"} ${String(c.confidence).padStart(3)} | ${(c.fullName || "-").padEnd(24)} | ` +

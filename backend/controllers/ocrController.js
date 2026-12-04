@@ -58,49 +58,48 @@ const isDemoUser = (user) => !!(user && (user.isDemo || (user.email && user.emai
 // ---------- Built-in Card Merging Function ----------
 function mergeParsedCards(cards) {
   if (!cards || cards.length === 0) return [];
-  
+
+  const names = cards.map((card) => meaningfulValue(card.fullName));
+  const matches = cards.map((a, i) => cards.map((b, j) => i !== j && areCardsDuplicate(a, b)));
+
+  // A card with no name that matches cards naming different people (e.g. a company
+  // card sharing the office phone with two colleagues) can't be attributed to
+  // either of them, so it stays separate.
+  const ambiguous = cards.map((_, i) =>
+    !names[i] && new Set(names.filter((name, j) => name && matches[i][j])).size > 1
+  );
+
   const merged = [];
   const processed = new Set();
-  
+
   for (let i = 0; i < cards.length; i++) {
     if (processed.has(i)) continue;
-    
-    const currentCard = cards[i];
-    const duplicates = [];
-    
-    // Find potential duplicates
-    for (let j = i + 1; j < cards.length; j++) {
-      if (processed.has(j)) continue;
-      
-      const otherCard = cards[j];
-      if (areCardsDuplicate(currentCard, otherCard)) {
-        duplicates.push(j);
+    processed.add(i);
+    const group = [i];
+
+    if (!ambiguous[i]) {
+      for (let j = i + 1; j < cards.length; j++) {
+        if (processed.has(j) || ambiguous[j] || !matches[i][j]) continue;
+        // Never combine two different people into one record
+        if (names[j] && group.some((g) => names[g] && names[g] !== names[j])) continue;
+        group.push(j);
+        processed.add(j);
       }
     }
-    
-    // Merge if duplicates found
-    if (duplicates.length > 0) {
-      const cardsToMerge = [currentCard, ...duplicates.map(idx => cards[idx])];
-      const mergedCard = mergeMultipleCards(cardsToMerge);
-      merged.push(mergedCard);
-      
-      // Mark as processed
-      processed.add(i);
-      duplicates.forEach(idx => processed.add(idx));
-    } else {
-      merged.push(currentCard);
-      processed.add(i);
-    }
+
+    merged.push(group.length > 1 ? mergeMultipleCards(group.map((g) => cards[g])) : cards[i]);
   }
-  
+
   return merged;
 }
 
 function areCardsDuplicate(card1, card2) {
   // Check for duplicate based on multiple criteria
-  const nameMatch = card1.fullName && card2.fullName && 
-    normalizeForComparison(card1.fullName) === normalizeForComparison(card2.fullName);
-    
+  const name1 = meaningfulValue(card1.fullName);
+  const name2 = meaningfulValue(card2.fullName);
+  const nameMatch = Boolean(name1) && name1 === name2;
+  const namesCompatible = !name1 || !name2 || name1 === name2;
+
   const emailMatch = card1.emails?.length > 0 && card2.emails?.length > 0 &&
     card1.emails.some(e1 => card2.emails.some(e2 => e1.toLowerCase() === e2.toLowerCase()));
     
@@ -117,18 +116,33 @@ function areCardsDuplicate(card1, card2) {
   // Catches repeat scans of cards with no printed name or email, and a card
   // back (company + phone, no name) uploaded separately from its front.
   const company1 = meaningfulValue(card1.company);
-  const name1 = meaningfulValue(card1.fullName);
-  const name2 = meaningfulValue(card2.fullName);
   const sameCompanySharedPhone = Boolean(company1) &&
     company1 === meaningfulValue(card2.company) &&
     phoneMatch &&
-    (!name1 || !name2 || name1 === name2);
+    namesCompatible;
+
+  // Same website with nothing contradicting it: the front and back of one card
+  // where only the website appears on both sides. Cards listing different phones
+  // or emails (e.g. two branch cards of one company) are not merged on website.
+  const websites2 = websiteHosts(card2);
+  const websiteMatch = websiteHosts(card1).some((host) => websites2.includes(host));
+  const phonesConflict = card1.phones?.length > 0 && card2.phones?.length > 0 && !phoneMatch;
+  const emailsConflict = card1.emails?.length > 0 && card2.emails?.length > 0 && !emailMatch;
+  const sameWebsiteNoConflict = websiteMatch && namesCompatible && !phonesConflict && !emailsConflict;
 
   // Consider duplicate if name matches and (email or phone matches), or if email and phone both match
   return (nameMatch && (emailMatch || phoneMatch)) ||
          (emailMatch && phoneMatch) ||
          (nameMatch && companyMatch && (emailMatch || phoneMatch)) ||
-         sameCompanySharedPhone;
+         sameCompanySharedPhone ||
+         sameWebsiteNoConflict;
+}
+
+// Website hosts for matching, e.g. "https://www.acme.in/contact" -> "acme.in"
+function websiteHosts(card) {
+  return ensureArray(card.websites)
+    .map((url) => String(url).toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split(/[/?#]/)[0])
+    .filter((host) => host && !GENERIC_DOMAINS.includes(host));
 }
 
 function normalizeForComparison(str) {
@@ -1039,7 +1053,24 @@ function normalizeClaudeCard(r) {
   };
 }
 
-// Returns { cards } on success, or { status, error } for the HTTP response.
+// Legacy Vision + GPT reading, used for photos the Claude path can't take (e.g. BMP).
+// Returns the parsed cards and how many cards were read before de-duplication.
+async function readCardsWithLegacy(imageGroups) {
+  const pairedCards = [];
+  for (const paths of imageGroups) {
+    try {
+      const ocrResults = await Promise.all(paths.map((p) => processOCR(p)));
+      pairedCards.push(ocrResults.length > 1 ? mergeCards(ocrResults[0], ocrResults[1]) : ocrResults[0]);
+    } catch (err) {
+      console.error("Legacy OCR fallback failed:", err.message);
+    }
+  }
+  const cards = pairedCards.length > 0 ? await parseCardsWithGPT(pairedCards, 5) : [];
+  return { cards, processed: pairedCards.length };
+}
+
+// Returns { cards, processed } on success, or { status, error } for the HTTP response.
+// `processed` counts cards read before duplicates are merged.
 async function readCardsWithClaude(req, mode) {
   let uploads;
   let imageGroups;
@@ -1059,13 +1090,26 @@ async function readCardsWithClaude(req, mode) {
   }
 
   try {
-    const extracted = await claudeCardService.extractCards(imageGroups);
-    const cards = extracted.filter(Boolean).map(normalizeClaudeCard);
+    const results = await claudeCardService.extractCards(imageGroups);
+    const cards = results.filter((r) => r.card).map((r) => normalizeClaudeCard(r.card));
+
+    // Photos in a format that can't be converted for Claude go through the
+    // legacy Vision + GPT pipeline, which accepts them (e.g. BMP)
+    const unsupportedGroups = imageGroups.filter(
+      (_, i) => results[i].error instanceof claudeCardService.UnsupportedImageError
+    );
+    let processed = cards.length;
+    if (unsupportedGroups.length > 0) {
+      const legacy = await readCardsWithLegacy(unsupportedGroups);
+      cards.push(...legacy.cards);
+      processed += legacy.processed;
+    }
+
     if (cards.length === 0) return { status: 500, error: "OCR processing failed" };
 
     // Same duplicate merge as the legacy path: combines photos of the same contact
     // (front and back uploaded separately, or the same card scanned twice)
-    return { cards: mergeParsedCards(cards) };
+    return { cards: mergeParsedCards(cards), processed };
   } finally {
     for (const f of uploads) {
       fs.promises.unlink(f.path).catch(() => {});
@@ -1199,11 +1243,13 @@ async function processBusinessCard(req, res) {
 
     let pairedCards = [];
     let finalParsed;
+    let processedCount = 0; // cards read, before duplicates are merged
 
     if (USE_CLAUDE_OCR) {
       const result = await readCardsWithClaude(req, mode);
       if (result.error) return res.status(result.status).json({ error: result.error });
       finalParsed = result.cards;
+      processedCount = result.processed;
     } else if (mode === "single") {
       const front = req.files["frontImage"]?.[0];
       const back = req.files["backImage"]?.[0];
@@ -1260,6 +1306,7 @@ async function processBusinessCard(req, res) {
     // GPT PARSING + MERGING (legacy engine)
     if (!USE_CLAUDE_OCR) {
       finalParsed = await parseCardsWithGPT(pairedCards, 5);
+      processedCount = pairedCards.length;
     }
     
     // Add metadata and validate
@@ -1360,7 +1407,7 @@ async function processBusinessCard(req, res) {
       mode,
       data: validatedCards,
       summary: {
-        totalProcessed: pairedCards.length,
+        totalProcessed: processedCount,
         validCards: validatedCards.length,
         averageConfidence: Math.round(validatedCards.reduce((sum, card) => sum + card.confidence, 0) / validatedCards.length) || 0
       }

@@ -2,6 +2,7 @@
 // Reads business-card photos directly with Claude (vision + structured output),
 // replacing the Google Vision OCR + GPT parsing steps.
 
+const path = require("path");
 const Anthropic = require("@anthropic-ai/sdk");
 const sharp = require("sharp");
 const llmLogger = require("../utils/llmLogger");
@@ -53,12 +54,21 @@ function isConfigured() {
   return Boolean(process.env.ANTHROPIC_API_KEY);
 }
 
+// Thrown when a photo can't be converted for Claude (e.g. BMP, which the upload
+// route accepts but sharp can't decode); callers can read it another way.
+class UnsupportedImageError extends Error {}
+
 async function toImageBlock(filePath) {
-  const jpeg = await sharp(filePath)
-    .rotate() // honour EXIF orientation from phone cameras
-    .resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, { fit: "inside", withoutEnlargement: true })
-    .jpeg({ quality: 85 })
-    .toBuffer();
+  let jpeg;
+  try {
+    jpeg = await sharp(filePath)
+      .rotate() // honour EXIF orientation from phone cameras
+      .resize(MAX_IMAGE_EDGE, MAX_IMAGE_EDGE, { fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+  } catch (err) {
+    throw new UnsupportedImageError(`Can't convert ${path.basename(filePath)} for Claude: ${err.message}`);
+  }
   return {
     type: "image",
     source: { type: "base64", media_type: "image/jpeg", data: jpeg.toString("base64") },
@@ -95,10 +105,11 @@ async function extractCard(imagePaths) {
     if (!textBlock) throw new Error("Claude returned no card data");
     const card = JSON.parse(textBlock.text);
 
+    // Metadata only: the card itself holds personal contact details
     llmLogger.logResponse("claudeCardService", fnName, {
       ...requestInfo,
+      stopReason: response.stop_reason,
       usage: response.usage,
-      parsedData: card,
     }, Date.now() - startTime);
 
     return card;
@@ -110,19 +121,18 @@ async function extractCard(imagePaths) {
 
 /**
  * Run fn over items with at most `limit` in flight; results keep input order.
- * A failed item yields null so one bad photo doesn't fail the whole upload.
+ * Each result is { value } or { error }, so one failure doesn't stop the rest.
  */
 async function mapWithConcurrency(items, limit, fn) {
-  const results = new Array(items.length).fill(null);
+  const results = new Array(items.length);
   let next = 0;
   async function worker() {
     while (next < items.length) {
       const index = next++;
       try {
-        results[index] = await fn(items[index], index);
-      } catch (err) {
-        console.error(`Claude card extraction failed for item ${index + 1}:`, err.message);
-        results[index] = null;
+        results[index] = { value: await fn(items[index], index) };
+      } catch (error) {
+        results[index] = { error };
       }
     }
   }
@@ -132,10 +142,19 @@ async function mapWithConcurrency(items, limit, fn) {
 
 /**
  * Extract many cards, one per entry in `imageGroups` (each entry is an array of
- * file paths: [front] or [front, back]). Failed cards come back as null.
+ * file paths: [front] or [front, back]). Returns one entry per group, in order:
+ * { card } on success, or { error } when that card couldn't be read - an
+ * UnsupportedImageError when its photo format can't be converted for Claude.
  */
-function extractCards(imageGroups) {
-  return mapWithConcurrency(imageGroups, CONCURRENCY, (paths) => extractCard(paths));
+async function extractCards(imageGroups) {
+  const results = await mapWithConcurrency(imageGroups, CONCURRENCY, (paths) => extractCard(paths));
+  return results.map(({ value, error }, i) => {
+    if (error) {
+      console.error(`Claude card extraction failed for card ${i + 1}:`, error.message);
+      return { error };
+    }
+    return { card: value };
+  });
 }
 
-module.exports = { extractCard, extractCards, isConfigured, MODEL };
+module.exports = { extractCard, extractCards, isConfigured, UnsupportedImageError, MODEL };
