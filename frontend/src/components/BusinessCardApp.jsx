@@ -43,34 +43,7 @@ import ChangePassword from "./ChangePassword";
 import { useAuth } from "../contexts/AuthContext";
 import UpdatePopup from "./ui/UpdatePopup";
 import { checkForUpdate } from "../utils/versionCheck";
-
-// URL deduplication utility function
-const deduplicateUrls = (urls, allowEmpty = false) => {
-  if (!Array.isArray(urls)) return [];
-  
-  const seen = new Set();
-  const unique = [];
-  
-  urls.forEach(url => {
-    if (url && typeof url === 'string') {
-      // Normalize URL for comparison (remove protocol, www, trailing slash)
-      const normalized = url.trim().toLowerCase()
-        .replace(/^https?:\/\//, '')
-        .replace(/^www\./, '')
-        .replace(/\/$/, '');
-      
-      if (normalized && !seen.has(normalized)) {
-        seen.add(normalized);
-        unique.push(url.trim());
-      }
-    } else if (allowEmpty && url === '') {
-      // Allow empty strings when adding new entries
-      unique.push('');
-    }
-  });
-  
-  return unique;
-};
+import { deduplicateUrls } from "../utils/websiteId";
 
 const BusinessCardApp = () => {
   // Auth context

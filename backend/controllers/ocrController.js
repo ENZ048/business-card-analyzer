@@ -12,11 +12,22 @@ const DemoSession = require("../models/DemoSession");
 const ScanActivity = require("../models/ScanActivity");
 const Card = require("../models/Card");
 const llmLogger = require("../utils/llmLogger");
+const claudeCardService = require("../services/claudeCardService");
+const { websiteId, deduplicateWebsites } = require("../utils/websiteId");
 
 const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const visionClient = new vision.ImageAnnotatorClient({
   credentials: JSON.parse(process.env.GOOGLE_CLOUD_CREDENTIALS),
 });
+
+// OCR engine: "claude" (Claude reads the card photos directly) or
+// "legacy" (Google Vision OCR + GPT parsing). Defaults to claude.
+const OCR_ENGINE = (process.env.OCR_ENGINE || "claude").toLowerCase();
+const USE_CLAUDE_OCR = OCR_ENGINE === "claude" && claudeCardService.isConfigured();
+if (OCR_ENGINE === "claude" && !USE_CLAUDE_OCR) {
+  console.warn("⚠️ OCR_ENGINE is claude but ANTHROPIC_API_KEY is not set - using legacy Vision + GPT pipeline");
+}
+console.log(`🔎 OCR engine: ${USE_CLAUDE_OCR ? `Claude (${claudeCardService.MODEL})` : "legacy (Google Vision + GPT)"}`);
 
 // ---------- Constants ----------
 const GENERIC_DOMAINS = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "rediff.com"];
@@ -48,68 +59,143 @@ const isDemoUser = (user) => !!(user && (user.isDemo || (user.email && user.emai
 // ---------- Built-in Card Merging Function ----------
 function mergeParsedCards(cards) {
   if (!cards || cards.length === 0) return [];
-  
-  const merged = [];
-  const processed = new Set();
-  
-  for (let i = 0; i < cards.length; i++) {
-    if (processed.has(i)) continue;
-    
-    const currentCard = cards[i];
-    const duplicates = [];
-    
-    // Find potential duplicates
-    for (let j = i + 1; j < cards.length; j++) {
-      if (processed.has(j)) continue;
-      
-      const otherCard = cards[j];
-      if (areCardsDuplicate(currentCard, otherCard)) {
-        duplicates.push(j);
+
+  const matches = cards.map((a, i) => cards.map((b, j) => i !== j && areCardsDuplicate(a, b)));
+
+  // Two cards can share a record if they match directly or nothing on them
+  // contradicts each other - and never when they name different people.
+  const consistent = cards.map((a, i) => cards.map((b, j) =>
+    i === j || (!namesConflict(a, b) && (matches[i][j] || !contactsConflict(a, b)))
+  ));
+
+  // A card that matches two cards which can't share a record (e.g. a company card
+  // sharing the office phone with two colleagues, or the website with two branches)
+  // can't be attributed to either one, so it stays separate.
+  const ambiguous = cards.map((_, i) => {
+    const linked = matches[i].flatMap((isMatch, j) => (isMatch ? [j] : []));
+    return linked.some((j, x) => linked.slice(x + 1).some((k) => !consistent[j][k]));
+  });
+
+  // Group the cards connected by matches through any member (so the result doesn't
+  // depend on upload order), leaving ambiguous cards out of every group.
+  const groupOf = new Array(cards.length).fill(-1);
+  const groups = [];
+  for (let start = 0; start < cards.length; start++) {
+    if (groupOf[start] !== -1) continue;
+    const group = [start];
+    groupOf[start] = groups.length;
+    if (!ambiguous[start]) {
+      for (let x = 0; x < group.length; x++) {
+        for (let j = 0; j < cards.length; j++) {
+          if (groupOf[j] === -1 && !ambiguous[j] && matches[group[x]][j]) {
+            groupOf[j] = groups.length;
+            group.push(j);
+          }
+        }
       }
     }
-    
-    // Merge if duplicates found
-    if (duplicates.length > 0) {
-      const cardsToMerge = [currentCard, ...duplicates.map(idx => cards[idx])];
-      const mergedCard = mergeMultipleCards(cardsToMerge);
-      merged.push(mergedCard);
-      
-      // Mark as processed
-      processed.add(i);
-      duplicates.forEach(idx => processed.add(idx));
+    groups.push(group.sort((a, b) => a - b));
+  }
+
+  // A group becomes one record only if every pair of its cards is consistent;
+  // otherwise its cards stay separate rather than guessing how to split them.
+  // Records keep the upload order of their first card.
+  const records = [];
+  for (const group of groups) {
+    const allConsistent = group.every((a, x) => group.slice(x + 1).every((b) => consistent[a][b]));
+    if (group.length > 1 && allConsistent) {
+      records.push({ order: group[0], card: mergeMultipleCards(group.map((g) => cards[g])) });
     } else {
-      merged.push(currentCard);
-      processed.add(i);
+      group.forEach((g) => records.push({ order: g, card: cards[g] }));
     }
   }
-  
+  const merged = records.sort((a, b) => a.order - b.order).map((r) => r.card);
+
   return merged;
 }
 
 function areCardsDuplicate(card1, card2) {
   // Check for duplicate based on multiple criteria
-  const nameMatch = card1.fullName && card2.fullName && 
-    normalizeForComparison(card1.fullName) === normalizeForComparison(card2.fullName);
-    
-  const emailMatch = card1.emails?.length > 0 && card2.emails?.length > 0 &&
-    card1.emails.some(e1 => card2.emails.some(e2 => e1.toLowerCase() === e2.toLowerCase()));
-    
-  const phoneMatch = card1.phones?.length > 0 && card2.phones?.length > 0 &&
-    card1.phones.some(p1 => card2.phones.some(p2 => 
-      normalizePhone(p1) === normalizePhone(p2)
-    ));
-    
+  const name1 = meaningfulValue(card1.fullName);
+  const name2 = meaningfulValue(card2.fullName);
+  const nameMatch = Boolean(name1) && name1 === name2;
+  const namesCompatible = !namesConflict(card1, card2);
+
+  const emailMatch = sharesEmail(card1, card2);
+  const phoneMatch = sharesPhone(card1, card2);
+
   const companyMatch = card1.company && card2.company &&
     normalizeForComparison(card1.company) === normalizeForComparison(card2.company);
-  
+
+  // Same company and a shared phone also means the same card, unless the two
+  // cards name different people (colleagues often share an office number).
+  // Catches repeat scans of cards with no printed name or email, and a card
+  // back (company + phone, no name) uploaded separately from its front.
+  const company1 = meaningfulValue(card1.company);
+  const sameCompanySharedPhone = Boolean(company1) &&
+    company1 === meaningfulValue(card2.company) &&
+    phoneMatch &&
+    namesCompatible &&
+    !emailsConflict(card1, card2); // different emails: different people at one office
+
+  // Same website with nothing contradicting it: the front and back of one card
+  // where only the website appears on both sides. Cards listing different phones
+  // or emails (e.g. two branch cards of one company) are not merged on website.
+  const websites2 = websiteIds(card2);
+  const websiteMatch = websiteIds(card1).some((id) => websites2.includes(id));
+  const sameWebsiteNoConflict = websiteMatch && namesCompatible && !contactsConflict(card1, card2);
+
   // Consider duplicate if name matches and (email or phone matches), or if email and phone both match
-  return (nameMatch && (emailMatch || phoneMatch)) || 
+  return (nameMatch && (emailMatch || phoneMatch)) ||
          (emailMatch && phoneMatch) ||
-         (nameMatch && companyMatch && (emailMatch || phoneMatch));
+         (nameMatch && companyMatch && (emailMatch || phoneMatch)) ||
+         sameCompanySharedPhone ||
+         sameWebsiteNoConflict;
 }
 
+function sharesEmail(a, b) {
+  return a.emails?.length > 0 && b.emails?.length > 0 &&
+    a.emails.some((e1) => b.emails.some((e2) => e1.toLowerCase() === e2.toLowerCase()));
+}
+
+function sharesPhone(a, b) {
+  return a.phones?.length > 0 && b.phones?.length > 0 &&
+    a.phones.some((p1) => b.phones.some((p2) => normalizePhone(p1) === normalizePhone(p2)));
+}
+
+// Both cards name someone, and not the same person
+function namesConflict(a, b) {
+  const name1 = meaningfulValue(a.fullName);
+  const name2 = meaningfulValue(b.fullName);
+  return Boolean(name1 && name2 && name1 !== name2);
+}
+
+// Both cards list emails and have none in common
+function emailsConflict(a, b) {
+  return a.emails?.length > 0 && b.emails?.length > 0 && !sharesEmail(a, b);
+}
+
+// Both cards list phones (or emails) and have none in common
+function contactsConflict(a, b) {
+  return (a.phones?.length > 0 && b.phones?.length > 0 && !sharesPhone(a, b)) ||
+         emailsConflict(a, b);
+}
+
+// Page ids of a card's website links (see utils/websiteId)
+function websiteIds(card) {
+  return ensureArray(card.websites).map(websiteId).filter(Boolean);
+}
+
+// Letters and digits in any script (\p{M} keeps combining marks such as
+// Devanagari vowel signs), so non-Latin names don't collapse to ""
 function normalizeForComparison(str) {
-  return str?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
+  return str ? String(str).normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "") : "";
+}
+
+// Normalized value, or "" when the field is empty or a placeholder like "N/A"
+function meaningfulValue(str) {
+  const normalized = normalizeForComparison(str);
+  return normalized === 'na' ? '' : normalized;
 }
 
 function normalizePhone(phone) {
@@ -247,107 +333,119 @@ function expandPhoneVariants(phones) {
 function normalizeWebsite(url) {
   if (!url) return "";
   
-  let clean = url.trim().toLowerCase();
-  
+  let clean = url.trim();
+
+  // Keep an explicit scheme (an http:// site may not serve https); add https://
+  // only when the link has none
+  const scheme = /^http:\/\//i.test(clean) ? "http" : "https";
+
   // Remove multiple protocols
   clean = clean.replace(/^(https?:\/\/)+/gi, "");
-  
+
   // Remove www
-  clean = clean.replace(/^www\./, "");
-  
-  // Remove trailing slashes and extra characters
-  clean = clean.replace(/[\/\s\n\r\t]*$/, "");
-  
+  clean = clean.replace(/^www\./i, "");
+
+  // Remove trailing whitespace, and trailing slashes only where they end the path:
+  // a slash at the end of a query value or fragment belongs to it (e.g. ?id=Dept/)
+  clean = clean.replace(/\s+$/, "");
+  if (!/[?#]/.test(clean)) clean = clean.replace(/\/+$/, "");
+
+  // Lowercase the host only: paths and queries can be case-sensitive (e.g. short links)
+  clean = clean.replace(/^[^\/?#]+/, (host) => host.toLowerCase());
+
   // Validate basic domain format
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}/.test(clean)) {
     return "";
   }
   
-  // Add https protocol
-  return "https://" + clean;
+  return `${scheme}://${clean}`;
 }
 
 function extractWebsites(text) {
+  // Each pattern yields the link text and where it sits in the OCR text. Links
+  // capture the whole host (with subdomains), path and query.
+  const TLDS = "com|org|net|edu|gov|mil|int|co\\.uk|co\\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn|app|tech|online|site|store|shop|blog|news|pro|club|agency|solutions|services|consulting|group|company|corp|ltd|inc";
   const websitePatterns = [
-    // Standard URLs with protocol
-    /https?:\/\/(?:www\.)?[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:[a-zA-Z]{2,}|[a-zA-Z]{2,}\.[a-zA-Z]{2,})(?:\/[^\s]*)*/gi,
-    
-    // URLs without protocol but with www
-    /www\.[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:com|org|net|edu|gov|mil|int|co\.uk|co\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn)(?:\/[^\s]*)*/gi,
-    
-    // Domain names without www (more comprehensive TLD list)
-    /\b[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:com|org|net|edu|gov|mil|int|co\.uk|co\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn|app|tech|online|site|store|shop|blog|news|pro|club|agency|solutions|services|consulting|group|company|corp|ltd|inc)\b/gi,
-    
-    // Common patterns found on business cards
-    /(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi,
-    
-    // Email domain extraction (sometimes companies use their website domain in email)
-    /(?:@)([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi
+    // Links with a scheme
+    { regex: /https?:\/\/[^\s<>"']+/gi },
+    // Links starting with www.
+    { regex: /\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d{1,5})?(?:[/?#][^\s<>"']*)?/gi },
+    // Bare domains (with subdomains) on a known TLD, with an optional port and path
+    { regex: new RegExp(`\\b(?:[a-zA-Z0-9][a-zA-Z0-9-]*\\.)+(?:${TLDS})\\b(?::\\d{1,5})?(?:[/?#][^\\s<>"']*)?`, "gi") },
+    // "Website: acme.in" style labels
+    { regex: /(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi, group: 1 },
+    // Email domains (companies often use their website domain for email)
+    { regex: /@([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi, group: 1 },
   ];
-  
-  const websites = [];
-  
-  websitePatterns.forEach((pattern, index) => {
-    const matches = text.match(pattern) || [];
-    
-    matches.forEach(match => {
-      let website = match;
-      
-      // For email domain pattern, extract just the domain
-      if (index === 4) { // Email domain pattern
-        const domainMatch = match.match(/@([^@\s]+)/);
-        if (domainMatch) {
-          website = domainMatch[1];
-        }
-      }
-      
-      // For website: prefix pattern, extract just the URL
-      if (index === 3) { // Website prefix pattern
-        const urlMatch = match.match(/(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/i);
-        if (urlMatch) {
-          website = urlMatch[1];
-        }
-      }
-      
-      websites.push(website);
+
+  const found = [];
+  for (const { regex, group } of websitePatterns) {
+    for (const match of text.matchAll(regex)) {
+      let link = group ? match[group] : match[0];
+      const start = match.index + (group ? match[0].lastIndexOf(link) : 0);
+      link = trimTrailingPunctuation(link);
+      found.push({ link, start, end: start + link.length });
+    }
+  }
+
+  // Keep the full link: drop shorter matches that sit inside a longer one (the
+  // "www." or bare-domain part of http://www.acme.in/contact)
+  const links = found
+    .filter((a) => !found.some((b) => b.start <= a.start && a.end <= b.end && b.end - b.start > a.end - a.start))
+    .sort((a, b) => a.start - b.start)
+    .map((f) => f.link.trim())
+    .filter((w) => {
+      const lower = w.toLowerCase();
+      // Skip generic domains, and anything that clearly isn't a website
+      if (GENERIC_DOMAINS.some((g) => lower.includes(g))) return false;
+      return w.length >= 4 && w.includes(".") && !w.includes(" ");
     });
-  });
-  
-  // Clean and filter websites
-  return [...new Set(websites
-    .map(w => w.trim().toLowerCase())
-    .filter(w => {
-      // Skip generic domains
-      if (GENERIC_DOMAINS.some(g => w.includes(g))) return false;
-      
-      // Skip if it's clearly not a website
-      if (w.length < 4) return false;
-      
-      // Must contain a dot
-      if (!w.includes('.')) return false;
-      
-      // Skip if it contains spaces (likely not a website)
-      if (w.includes(' ')) return false;
-      
+
+  return normalizeWebsiteList(links).filter((w) => {
+    try {
+      new URL(w);
       return true;
-    })
-    .map(normalizeWebsite)
-    .filter(w => {
-      if (!w) return false;
-      try {
-        new URL(w);
-        return true;
-      } catch {
-        // If URL constructor fails, try adding common protocols
-        try {
-          new URL('https://' + w.replace(/^https?:\/\//, ''));
-          return true;
-        } catch {
-          return false;
-        }
-      }
-    })
-  )];
+    } catch {
+      return false;
+    }
+  });
+}
+
+// Sentence punctuation after a link isn't part of it. A closing bracket is only
+// trimmed when unmatched, so /Locations_(West) keeps its ")".
+function trimTrailingPunctuation(link) {
+  const OPENING = { ")": "(", "]": "[", "}": "{" };
+  let out = link;
+  for (;;) {
+    const last = out.slice(-1);
+    if (/[.,;:!?'"]/.test(last)) {
+      out = out.slice(0, -1);
+    } else if (OPENING[last] && out.split(last).length > out.split(OPENING[last]).length) {
+      out = out.slice(0, -1); // more closing than opening brackets
+    } else {
+      return out;
+    }
+  }
+}
+
+// Normalize a card's website links and drop duplicates (see utils/websiteId). A
+// link written without a scheme is dropped when the same link also appears with
+// one, so a printed http:// link doesn't gain an invented https:// twin.
+function normalizeWebsiteList(rawUrls) {
+  const links = ensureArray(rawUrls)
+    .map((raw) => ({ url: normalizeWebsite(String(raw || "")), hasScheme: /^\s*https?:\/\//i.test(String(raw || "")) }))
+    .filter((link) => link.url);
+  // A copy written without a scheme is the same link when, read with the explicit
+  // link's scheme, it is the same page. Reading it with that scheme first lets
+  // default ports (http://x:80) and tracking tags compare correctly.
+  const pageOf = (url) => websiteId(url) || url;
+  const schemedPages = new Set(links.filter((link) => link.hasScheme).map((link) => pageOf(link.url)));
+  const isCopyOfSchemedLink = (link) => ["http", "https"].some(
+    (scheme) => schemedPages.has(pageOf(`${scheme}://${link.url.replace(/^https?:\/\//i, "")}`))
+  );
+  return deduplicateWebsites(
+    links.filter((link) => link.hasScheme || !isCopyOfSchemedLink(link)).map((link) => link.url)
+  );
 }
 
 // ---------- Enhanced Name Extraction ----------
@@ -685,7 +783,38 @@ async function processInBatches(items, batchSize, fn) {
 }
 
 // ---------- Enhanced GPT Parsing with Better Website Extraction ----------
-async function parseCardsWithGPT(cards, batchSize = 5) {
+// Error safe to log when card content must stay out of logs: its type and HTTP status
+// and stack frames, but not its message (e.g. JSON.parse errors quote the input)
+function withoutErrorContent(err) {
+  const name = err?.name || "Error";
+  const safe = new Error(`${name}${err?.status ? ` (HTTP ${err.status})` : ""} - details withheld`);
+  safe.name = name;
+  const frames = String(err?.stack || "").split("\n").filter((line) => /^\s+at /.test(line));
+  safe.stack = [`${name}: ${safe.message}`, ...frames].join("\n");
+  return safe;
+}
+
+// Log fields that carry no card content: no OCR text, prompts or parsed contact details
+function withoutCardContent(data) {
+  if (!data) return data;
+  return {
+    model: data.model || data.rawResponse?.model,
+    isRetry: data.isRetry,
+    batchIndex: data.batchInfo?.batchIndex,
+    batchSize: data.batchInfo?.batchSize,
+    gptCardsCount: data.gptCardsCount,
+    expectedCount: data.expectedCount,
+    retryCardsCount: data.retryCardsCount,
+    usage: data.usage,
+  };
+}
+
+// redactLogs: log only metadata for each batch and only the type of any error
+//   (no OCR text, prompts or parsed contact details)
+// mergeDuplicates: false when the caller merges these cards together with others
+async function parseCardsWithGPT(cards, batchSize = 5, { redactLogs = false, mergeDuplicates = true } = {}) {
+  const logData = redactLogs ? withoutCardContent : (data) => data;
+  const logError = redactLogs ? withoutErrorContent : (err) => err;
   const startTime = Date.now();
   
   // Log the overall parsing request
@@ -796,7 +925,7 @@ Return valid JSON only:`;
       };
 
       // Log the batch request
-      llmLogger.logRequest('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, requestData);
+      llmLogger.logRequest('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, logData(requestData));
 
       try {
         const response = await client.chat.completions.create({
@@ -838,13 +967,13 @@ Return valid JSON only:`;
         const gptCards = parsed.cards;
         
         // Log the batch response
-        llmLogger.logResponse('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, {
+        llmLogger.logResponse('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, logData({
           rawResponse: response,
           parsedData: parsed,
           gptCardsCount: gptCards.length,
           expectedCount: batch.length,
           usage: response.usage
-        }, batchProcessingTime);
+        }), batchProcessingTime);
         
         if (gptCards.length !== batch.length) {
           console.warn(`GPT returned ${gptCards.length} cards but expected ${batch.length} in batch ${batchIndex}`);
@@ -854,10 +983,10 @@ Return valid JSON only:`;
         
       } catch (err) {
         const batchProcessingTime = Date.now() - batchStartTime;
-        console.error(`GPT Error in batch ${batchIndex}:`, err.message);
+        console.error(`GPT Error in batch ${batchIndex}:`, logError(err).message);
         
         // Log the error
-        llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, err, requestData);
+        llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}`, logError(err), logData(requestData));
         
         // Retry once with simpler prompt
         try {
@@ -874,7 +1003,7 @@ ${batch.map((card, idx) => `Card ${idx + 1}: ${card.text}`).join('\n\n')}`;
           };
 
           // Log the retry request
-          llmLogger.logRequest('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, retryRequestData);
+          llmLogger.logRequest('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, logData(retryRequestData));
 
           const retryResponse = await client.chat.completions.create({
             model: "gpt-4o-mini",
@@ -887,20 +1016,20 @@ ${batch.map((card, idx) => `Card ${idx + 1}: ${card.text}`).join('\n\n')}`;
           const retryCards = retryParsed.cards || [retryParsed];
           
           // Log the retry response
-          llmLogger.logResponse('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, {
+          llmLogger.logResponse('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, logData({
             rawResponse: retryResponse,
             parsedData: retryParsed,
             retryCardsCount: retryCards.length,
             usage: retryResponse.usage
-          }, retryProcessingTime);
+          }), retryProcessingTime);
           
           return retryCards.map((r, i) => normalizeCard(r, batch[i], offset + i + 1));
         } catch (retryErr) {
           const retryProcessingTime = Date.now() - batchStartTime;
-          console.error("GPT retry failed:", retryErr);
+          console.error("GPT retry failed:", logError(retryErr));
           
           // Log the retry error
-          llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, retryErr, requestData);
+          llmLogger.logError('ocrController', `parseCardsWithGPT_batch_${batchIndex}_retry`, logError(retryErr), logData(requestData));
           
           return batch.map((c, i) => fallbackParse(c, offset + i + 1));
         }
@@ -910,7 +1039,7 @@ ${batch.map((card, idx) => `Card ${idx + 1}: ${card.text}`).join('\n\n')}`;
 
   const totalProcessingTime = Date.now() - startTime;
   const flatResults = results.flat();
-  const mergedResults = mergeParsedCards(flatResults);
+  const mergedResults = mergeDuplicates ? mergeParsedCards(flatResults) : flatResults;
 
   // Log the overall parsing response
   llmLogger.logResponse('ocrController', 'parseCardsWithGPT', {
@@ -955,9 +1084,7 @@ function normalizeCard(r, fallback, index) {
     ...ensureArray(r.websites || []),
     ...ensureArray(fallback.websites || [])
   ];
-  const uniqueWebsites = [...new Set(allWebsites)]
-    .map(normalizeWebsite)
-    .filter(Boolean);
+  const uniqueWebsites = normalizeWebsiteList(allWebsites);
 
   return {
     cardId: uuidv4(),
@@ -984,11 +1111,94 @@ function fallbackParse(c, index) {
     company,
     phones: expandPhoneVariants(ensureArray(c.phones)),
     emails: ensureArray(c.emails),
-    websites: ensureArray(c.websites).map(normalizeWebsite).filter(Boolean),
+    websites: normalizeWebsiteList(c.websites),
     address: cleanAddress(fallbackAddressFromText(c.text)),
     gptSource: "fallback",
     confidence: 0,
   };
+}
+
+// ---------- Claude Engine: read card photos directly ----------
+function normalizeClaudeCard(r) {
+  const emails = ensureArray(r.emails).map((e) => e.trim()).filter(Boolean);
+  const websites = normalizeWebsiteList(r.websites);
+
+  return {
+    cardId: uuidv4(),
+    fullName: cleanName(r.fullName || ""),
+    jobTitle: (r.jobTitle || "").trim(),
+    company: sanitizeCompany((r.company || "").trim(), websites, emails, []),
+    phones: expandPhoneVariants(r.phones),
+    emails,
+    websites,
+    address: cleanAddress(r.address),
+    gptSource: "claude",
+    confidence: 0,
+  };
+}
+
+// Legacy Vision + GPT reading, used for photos the Claude path can't take (e.g. BMP).
+// Returns the parsed cards and how many cards were read before de-duplication.
+async function readCardsWithLegacy(imageGroups) {
+  const pairedCards = [];
+  for (const paths of imageGroups) {
+    try {
+      const ocrResults = await Promise.all(paths.map((p) => processOCR(p)));
+      pairedCards.push(ocrResults.length > 1 ? mergeCards(ocrResults[0], ocrResults[1]) : ocrResults[0]);
+    } catch (err) {
+      console.error("Legacy OCR fallback failed:", err.message);
+    }
+  }
+  const cards = pairedCards.length > 0 ? await parseCardsWithGPT(pairedCards, 5, { redactLogs: true, mergeDuplicates: false }) : [];
+  return { cards, processed: pairedCards.length };
+}
+
+// Returns { cards, processed } on success, or { status, error } for the HTTP response.
+// `processed` counts cards read before duplicates are merged.
+async function readCardsWithClaude(req, mode) {
+  let uploads;
+  let imageGroups;
+
+  if (mode === "single") {
+    const front = req.files["frontImage"]?.[0];
+    const back = req.files["backImage"]?.[0];
+    if (!front) return { status: 400, error: "Front image is required in single mode" };
+    uploads = [front, back].filter(Boolean);
+    imageGroups = [uploads.map((f) => f.path)]; // front + back -> one card
+  } else if (mode === "bulk") {
+    uploads = req.files["files"] || [];
+    if (uploads.length === 0) return { status: 400, error: "No files uploaded for bulk mode" };
+    imageGroups = uploads.map((f) => [f.path]); // one card per photo
+  } else {
+    return { status: 400, error: "Invalid mode. Use 'single' or 'bulk'" };
+  }
+
+  try {
+    const results = await claudeCardService.extractCards(imageGroups);
+    const cards = results.filter((r) => r.card).map((r) => normalizeClaudeCard(r.card));
+
+    // Photos in a format that can't be converted for Claude go through the
+    // legacy Vision + GPT pipeline, which accepts them (e.g. BMP)
+    const unsupportedGroups = imageGroups.filter(
+      (_, i) => results[i].error instanceof claudeCardService.UnsupportedImageError
+    );
+    let processed = cards.length;
+    if (unsupportedGroups.length > 0) {
+      const legacy = await readCardsWithLegacy(unsupportedGroups);
+      cards.push(...legacy.cards);
+      processed += legacy.processed;
+    }
+
+    if (cards.length === 0) return { status: 500, error: "OCR processing failed" };
+
+    // Same duplicate merge as the legacy path: combines photos of the same contact
+    // (front and back uploaded separately, or the same card scanned twice)
+    return { cards: mergeParsedCards(cards), processed };
+  } finally {
+    for (const f of uploads) {
+      fs.promises.unlink(f.path).catch(() => {});
+    }
+  }
 }
 
 // ---------- Validation and Confidence Scoring ----------
@@ -1116,8 +1326,15 @@ async function processBusinessCard(req, res) {
     }
 
     let pairedCards = [];
+    let finalParsed;
+    let processedCount = 0; // cards read, before duplicates are merged
 
-    if (mode === "single") {
+    if (USE_CLAUDE_OCR) {
+      const result = await readCardsWithClaude(req, mode);
+      if (result.error) return res.status(result.status).json({ error: result.error });
+      finalParsed = result.cards;
+      processedCount = result.processed;
+    } else if (mode === "single") {
       const front = req.files["frontImage"]?.[0];
       const back = req.files["backImage"]?.[0];
       
@@ -1170,8 +1387,11 @@ async function processBusinessCard(req, res) {
       return res.status(400).json({ error: "Invalid mode. Use 'single' or 'bulk'" });
     }
 
-    // GPT PARSING + MERGING
-    const finalParsed = await parseCardsWithGPT(pairedCards, 5);
+    // GPT PARSING + MERGING (legacy engine)
+    if (!USE_CLAUDE_OCR) {
+      finalParsed = await parseCardsWithGPT(pairedCards, 5);
+      processedCount = pairedCards.length;
+    }
     
     // Add metadata and validate
     const validatedCards = finalParsed.map(card => {
@@ -1271,7 +1491,7 @@ async function processBusinessCard(req, res) {
       mode,
       data: validatedCards,
       summary: {
-        totalProcessed: pairedCards.length,
+        totalProcessed: processedCount,
         validCards: validatedCards.length,
         averageConfidence: Math.round(validatedCards.reduce((sum, card) => sum + card.confidence, 0) / validatedCards.length) || 0
       }
@@ -1319,5 +1539,7 @@ module.exports = {
   extractPhones,
   extractWebsites,
   extractNameFromText,
-  validateAndScoreCard
+  validateAndScoreCard,
+  mergeParsedCards,
+  readCardsWithClaude
 };
