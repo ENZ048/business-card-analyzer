@@ -239,9 +239,14 @@ function websiteId(url) {
   const kept = [...parsed.searchParams].filter(([key]) => !isTrackingParam(host, key));
   const query = new URLSearchParams(kept).toString();
 
+  // The fragment can be the page on hash-routed sites (#/branch/East), and a
+  // non-default port can be a different service, so both are part of the id
+  const port = parsed.port ? `:${parsed.port}` : "";
+  const fragment = parsed.hash;
+
   // A bare shared-platform host ("instagram.com") identifies no business
-  if (!pagePath && !query && SHARED_PLATFORM_HOSTS.includes(host)) return "";
-  return host + pagePath + (query ? `?${query}` : "");
+  if (!port && !pagePath && !query && !fragment && SHARED_PLATFORM_HOSTS.includes(host)) return "";
+  return host + port + pagePath + (query ? `?${query}` : "") + fragment;
 }
 
 // Letters and digits in any script (\p{M} keeps combining marks such as
@@ -399,8 +404,10 @@ function normalizeWebsite(url) {
   // Remove www
   clean = clean.replace(/^www\./i, "");
 
-  // Remove trailing slashes and extra characters
-  clean = clean.replace(/[\/\s\n\r\t]*$/, "");
+  // Remove trailing whitespace, and trailing slashes only where they end the path:
+  // a slash at the end of a query value or fragment belongs to it (e.g. ?id=Dept/)
+  clean = clean.replace(/\s+$/, "");
+  if (!/[?#]/.test(clean)) clean = clean.replace(/\/+$/, "");
 
   // Lowercase the host only: paths and queries can be case-sensitive (e.g. short links)
   clean = clean.replace(/^[^\/?#]+/, (host) => host.toLowerCase());
