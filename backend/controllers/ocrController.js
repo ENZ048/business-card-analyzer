@@ -435,12 +435,16 @@ function normalizeWebsiteList(rawUrls) {
   const links = ensureArray(rawUrls)
     .map((raw) => ({ url: normalizeWebsite(String(raw || "")), hasScheme: /^\s*https?:\/\//i.test(String(raw || "")) }))
     .filter((link) => link.url);
-  // Same page apart from the scheme, compared by page identity (so a tracking
-  // tag on one copy doesn't make them look different)
-  const pageKey = (url) => (websiteId(url) || url).replace(/^https?:\/\//i, "");
-  const schemed = new Set(links.filter((link) => link.hasScheme).map((link) => pageKey(link.url)));
+  // A copy written without a scheme is the same link when, read with the explicit
+  // link's scheme, it is the same page. Reading it with that scheme first lets
+  // default ports (http://x:80) and tracking tags compare correctly.
+  const pageOf = (url) => websiteId(url) || url;
+  const schemedPages = new Set(links.filter((link) => link.hasScheme).map((link) => pageOf(link.url)));
+  const isCopyOfSchemedLink = (link) => ["http", "https"].some(
+    (scheme) => schemedPages.has(pageOf(`${scheme}://${link.url.replace(/^https?:\/\//i, "")}`))
+  );
   return deduplicateWebsites(
-    links.filter((link) => link.hasScheme || !schemed.has(pageKey(link.url))).map((link) => link.url)
+    links.filter((link) => link.hasScheme || !isCopyOfSchemedLink(link)).map((link) => link.url)
   );
 }
 
