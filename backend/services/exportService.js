@@ -8,30 +8,9 @@ function normalizeArrayField(field) {
   return [field];
 }
 
-// Deduplicate websites array with enhanced URL normalization
-function deduplicateWebsites(websites) {
-  if (!websites || !Array.isArray(websites)) return [];
-  
-  const seen = new Set();
-  const unique = [];
-  
-  websites.forEach(website => {
-    if (website && typeof website === 'string') {
-      // Normalize URL for comparison (remove protocol, www, trailing slash)
-      const normalized = website.trim().toLowerCase()
-        .replace(/^https?:\/\//, '')
-        .replace(/^www\./, '')
-        .replace(/\/$/, '');
-      
-      if (normalized && !seen.has(normalized)) {
-        seen.add(normalized);
-        unique.push(website.trim());
-      }
-    }
-  });
-  
-  return unique;
-}
+// Deduplicate websites with the same page comparison used to match duplicate cards
+// (keeps links that differ by query value, case or scheme; drops www/tracking variants)
+const { deduplicateWebsites } = require("../utils/websiteId");
 
 // Generate single VCF string
 function generateVCF(contact) {

@@ -13,6 +13,7 @@ const ScanActivity = require("../models/ScanActivity");
 const Card = require("../models/Card");
 const llmLogger = require("../utils/llmLogger");
 const claudeCardService = require("../services/claudeCardService");
+const { websiteId } = require("../utils/websiteId");
 
 const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const visionClient = new vision.ImageAnnotatorClient({
@@ -180,73 +181,9 @@ function contactsConflict(a, b) {
          emailsConflict(a, b);
 }
 
-// Hosts where the bare domain identifies no business; only a profile path does
-const SHARED_PLATFORM_HOSTS = [
-  "facebook.com", "fb.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
-  "youtube.com", "wa.me", "whatsapp.com", "t.me", "linktr.ee", "google.com", "goo.gl", "bit.ly",
-];
-
-// Ad-click ids that never identify a page on any site (plus every utm_* tag)
-const GLOBAL_TRACKING_PARAMS = ["fbclid", "gclid"];
-
-// Share tags that are only tracking on their own platform; elsewhere a parameter
-// like ref= or si= can identify the page (e.g. a directory's branch listing)
-const PLATFORM_TRACKING_PARAMS = {
-  "facebook.com": ["ref", "mibextid"],
-  "fb.com": ["ref", "mibextid"],
-  "instagram.com": ["igsh", "igshid"],
-  "youtube.com": ["si", "feature"],
-  "youtu.be": ["si", "feature"],
-};
-
-// Platforms whose profile paths ignore case (instagram.com/AcmeFoods is /acmefoods).
-// Not YouTube: its /channel/ ids are case-sensitive.
-const CASE_INSENSITIVE_PATH_HOSTS = ["instagram.com", "facebook.com", "fb.com", "twitter.com", "x.com", "linkedin.com"];
-
-function isTrackingParam(host, key) {
-  const name = key.toLowerCase();
-  return name.startsWith("utm_") ||
-    GLOBAL_TRACKING_PARAMS.includes(name) ||
-    (PLATFORM_TRACKING_PARAMS[host] || []).includes(name);
-}
-
-// Website identifiers for matching: host + path + identifying query parameters, so
-// different profiles on a shared platform stay distinct, e.g.
-// "https://m.facebook.com/profile.php?id=100&fbclid=x" -> "facebook.com/profile.php?id=100"
+// Page ids of a card's website links (see utils/websiteId)
 function websiteIds(card) {
   return ensureArray(card.websites).map(websiteId).filter(Boolean);
-}
-
-function websiteId(url) {
-  const raw = String(url || "").trim();
-  let parsed;
-  try {
-    parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-  } catch {
-    return "";
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^(www|m)\./, "");
-  if (!host.includes(".") || GENERIC_DOMAINS.includes(host)) return "";
-
-  // Paths keep their case (they can be case-sensitive), except on platforms whose
-  // profile names ignore case
-  let pagePath = parsed.pathname.replace(/\/+$/, "");
-  if (CASE_INSENSITIVE_PATH_HOSTS.includes(host)) pagePath = pagePath.toLowerCase();
-
-  // Query parameters keep their case and order (a site can use the first of
-  // repeated values); URLSearchParams re-encodes them, so an escaped "&" stays
-  // part of its value
-  const kept = [...parsed.searchParams].filter(([key]) => !isTrackingParam(host, key));
-  const query = new URLSearchParams(kept).toString();
-
-  // The fragment can be the page on hash-routed sites (#/branch/East), and a
-  // non-default port can be a different service, so both are part of the id
-  const port = parsed.port ? `:${parsed.port}` : "";
-  const fragment = parsed.hash;
-
-  // A bare shared-platform host ("instagram.com") identifies no business
-  if (!port && !pagePath && !query && !fragment && SHARED_PLATFORM_HOSTS.includes(host)) return "";
-  return host + port + pagePath + (query ? `?${query}` : "") + fragment;
 }
 
 // Letters and digits in any script (\p{M} keeps combining marks such as
@@ -398,6 +335,10 @@ function normalizeWebsite(url) {
   
   let clean = url.trim();
 
+  // Keep an explicit scheme (an http:// site may not serve https); add https://
+  // only when the link has none
+  const scheme = /^http:\/\//i.test(clean) ? "http" : "https";
+
   // Remove multiple protocols
   clean = clean.replace(/^(https?:\/\/)+/gi, "");
 
@@ -417,8 +358,7 @@ function normalizeWebsite(url) {
     return "";
   }
   
-  // Add https protocol
-  return "https://" + clean;
+  return `${scheme}://${clean}`;
 }
 
 function extractWebsites(text) {
