@@ -199,6 +199,10 @@ const PLATFORM_TRACKING_PARAMS = {
   "youtu.be": ["si", "feature"],
 };
 
+// Platforms whose profile paths ignore case (instagram.com/AcmeFoods is /acmefoods).
+// Not YouTube: its /channel/ ids are case-sensitive.
+const CASE_INSENSITIVE_PATH_HOSTS = ["instagram.com", "facebook.com", "fb.com", "twitter.com", "x.com", "linkedin.com"];
+
 function isTrackingParam(host, key) {
   const name = key.toLowerCase();
   return name.startsWith("utm_") ||
@@ -224,12 +228,15 @@ function websiteId(url) {
   const host = parsed.hostname.toLowerCase().replace(/^(www|m)\./, "");
   if (!host.includes(".") || GENERIC_DOMAINS.includes(host)) return "";
 
-  const pagePath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
-  const kept = [...parsed.searchParams]
-    .filter(([key]) => !isTrackingParam(host, key))
-    .map(([key, value]) => [key.toLowerCase(), value.toLowerCase()])
-    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
-  // URLSearchParams re-encodes values, so an escaped "&" stays part of its value
+  // Paths keep their case (they can be case-sensitive), except on platforms whose
+  // profile names ignore case
+  let pagePath = parsed.pathname.replace(/\/+$/, "");
+  if (CASE_INSENSITIVE_PATH_HOSTS.includes(host)) pagePath = pagePath.toLowerCase();
+
+  // Query parameters keep their case and order (a site can use the first of
+  // repeated values); URLSearchParams re-encodes them, so an escaped "&" stays
+  // part of its value
+  const kept = [...parsed.searchParams].filter(([key]) => !isTrackingParam(host, key));
   const query = new URLSearchParams(kept).toString();
 
   // A bare shared-platform host ("instagram.com") identifies no business
@@ -384,17 +391,20 @@ function expandPhoneVariants(phones) {
 function normalizeWebsite(url) {
   if (!url) return "";
   
-  let clean = url.trim().toLowerCase();
-  
+  let clean = url.trim();
+
   // Remove multiple protocols
   clean = clean.replace(/^(https?:\/\/)+/gi, "");
-  
+
   // Remove www
-  clean = clean.replace(/^www\./, "");
-  
+  clean = clean.replace(/^www\./i, "");
+
   // Remove trailing slashes and extra characters
   clean = clean.replace(/[\/\s\n\r\t]*$/, "");
-  
+
+  // Lowercase the host only: paths and queries can be case-sensitive (e.g. short links)
+  clean = clean.replace(/^[^\/?#]+/, (host) => host.toLowerCase());
+
   // Validate basic domain format
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}/.test(clean)) {
     return "";
