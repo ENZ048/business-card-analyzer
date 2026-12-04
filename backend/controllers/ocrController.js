@@ -12,11 +12,21 @@ const DemoSession = require("../models/DemoSession");
 const ScanActivity = require("../models/ScanActivity");
 const Card = require("../models/Card");
 const llmLogger = require("../utils/llmLogger");
+const claudeCardService = require("../services/claudeCardService");
 
 const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const visionClient = new vision.ImageAnnotatorClient({
   credentials: JSON.parse(process.env.GOOGLE_CLOUD_CREDENTIALS),
 });
+
+// OCR engine: "claude" (Claude reads the card photos directly) or
+// "legacy" (Google Vision OCR + GPT parsing). Defaults to claude.
+const OCR_ENGINE = (process.env.OCR_ENGINE || "claude").toLowerCase();
+const USE_CLAUDE_OCR = OCR_ENGINE === "claude" && claudeCardService.isConfigured();
+if (OCR_ENGINE === "claude" && !USE_CLAUDE_OCR) {
+  console.warn("⚠️ OCR_ENGINE is claude but ANTHROPIC_API_KEY is not set - using legacy Vision + GPT pipeline");
+}
+console.log(`🔎 OCR engine: ${USE_CLAUDE_OCR ? `Claude (${claudeCardService.MODEL})` : "legacy (Google Vision + GPT)"}`);
 
 // ---------- Constants ----------
 const GENERIC_DOMAINS = ["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "rediff.com"];
@@ -101,15 +111,34 @@ function areCardsDuplicate(card1, card2) {
     
   const companyMatch = card1.company && card2.company &&
     normalizeForComparison(card1.company) === normalizeForComparison(card2.company);
-  
+
+  // Same company and a shared phone also means the same card, unless the two
+  // cards name different people (colleagues often share an office number).
+  // Catches repeat scans of cards with no printed name or email, and a card
+  // back (company + phone, no name) uploaded separately from its front.
+  const company1 = meaningfulValue(card1.company);
+  const name1 = meaningfulValue(card1.fullName);
+  const name2 = meaningfulValue(card2.fullName);
+  const sameCompanySharedPhone = Boolean(company1) &&
+    company1 === meaningfulValue(card2.company) &&
+    phoneMatch &&
+    (!name1 || !name2 || name1 === name2);
+
   // Consider duplicate if name matches and (email or phone matches), or if email and phone both match
-  return (nameMatch && (emailMatch || phoneMatch)) || 
+  return (nameMatch && (emailMatch || phoneMatch)) ||
          (emailMatch && phoneMatch) ||
-         (nameMatch && companyMatch && (emailMatch || phoneMatch));
+         (nameMatch && companyMatch && (emailMatch || phoneMatch)) ||
+         sameCompanySharedPhone;
 }
 
 function normalizeForComparison(str) {
   return str?.toLowerCase().replace(/[^a-z0-9]/g, '') || '';
+}
+
+// Normalized value, or "" when the field is empty or a placeholder like "N/A"
+function meaningfulValue(str) {
+  const normalized = normalizeForComparison(str);
+  return normalized === 'na' ? '' : normalized;
 }
 
 function normalizePhone(phone) {
@@ -991,6 +1020,59 @@ function fallbackParse(c, index) {
   };
 }
 
+// ---------- Claude Engine: read card photos directly ----------
+function normalizeClaudeCard(r) {
+  const emails = ensureArray(r.emails).map((e) => e.trim()).filter(Boolean);
+  const websites = [...new Set(ensureArray(r.websites).map(normalizeWebsite).filter(Boolean))];
+
+  return {
+    cardId: uuidv4(),
+    fullName: cleanName(r.fullName || ""),
+    jobTitle: (r.jobTitle || "").trim(),
+    company: sanitizeCompany((r.company || "").trim(), websites, emails, []),
+    phones: expandPhoneVariants(r.phones),
+    emails,
+    websites,
+    address: cleanAddress(r.address),
+    gptSource: "claude",
+    confidence: 0,
+  };
+}
+
+// Returns { cards } on success, or { status, error } for the HTTP response.
+async function readCardsWithClaude(req, mode) {
+  let uploads;
+  let imageGroups;
+
+  if (mode === "single") {
+    const front = req.files["frontImage"]?.[0];
+    const back = req.files["backImage"]?.[0];
+    if (!front) return { status: 400, error: "Front image is required in single mode" };
+    uploads = [front, back].filter(Boolean);
+    imageGroups = [uploads.map((f) => f.path)]; // front + back -> one card
+  } else if (mode === "bulk") {
+    uploads = req.files["files"] || [];
+    if (uploads.length === 0) return { status: 400, error: "No files uploaded for bulk mode" };
+    imageGroups = uploads.map((f) => [f.path]); // one card per photo
+  } else {
+    return { status: 400, error: "Invalid mode. Use 'single' or 'bulk'" };
+  }
+
+  try {
+    const extracted = await claudeCardService.extractCards(imageGroups);
+    const cards = extracted.filter(Boolean).map(normalizeClaudeCard);
+    if (cards.length === 0) return { status: 500, error: "OCR processing failed" };
+
+    // Same duplicate merge as the legacy path: combines photos of the same contact
+    // (front and back uploaded separately, or the same card scanned twice)
+    return { cards: mergeParsedCards(cards) };
+  } finally {
+    for (const f of uploads) {
+      fs.promises.unlink(f.path).catch(() => {});
+    }
+  }
+}
+
 // ---------- Validation and Confidence Scoring ----------
 function validateAndScoreCard(card) {
   let confidence = 0;
@@ -1116,8 +1198,13 @@ async function processBusinessCard(req, res) {
     }
 
     let pairedCards = [];
+    let finalParsed;
 
-    if (mode === "single") {
+    if (USE_CLAUDE_OCR) {
+      const result = await readCardsWithClaude(req, mode);
+      if (result.error) return res.status(result.status).json({ error: result.error });
+      finalParsed = result.cards;
+    } else if (mode === "single") {
       const front = req.files["frontImage"]?.[0];
       const back = req.files["backImage"]?.[0];
       
@@ -1170,8 +1257,10 @@ async function processBusinessCard(req, res) {
       return res.status(400).json({ error: "Invalid mode. Use 'single' or 'bulk'" });
     }
 
-    // GPT PARSING + MERGING
-    const finalParsed = await parseCardsWithGPT(pairedCards, 5);
+    // GPT PARSING + MERGING (legacy engine)
+    if (!USE_CLAUDE_OCR) {
+      finalParsed = await parseCardsWithGPT(pairedCards, 5);
+    }
     
     // Add metadata and validate
     const validatedCards = finalParsed.map(card => {
@@ -1319,5 +1408,7 @@ module.exports = {
   extractPhones,
   extractWebsites,
   extractNameFromText,
-  validateAndScoreCard
+  validateAndScoreCard,
+  mergeParsedCards,
+  readCardsWithClaude
 };
