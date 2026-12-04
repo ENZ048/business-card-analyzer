@@ -95,7 +95,12 @@ function generateCSV(contacts, fields) {
         // Get value directly since field names are now consistent
         let value = contact[field];
 
-        if (Array.isArray(value)) {
+        if (field === "websites" && value) {
+          // De-duplicate the original links: a URL can itself contain ';'. Only an
+          // older ';'-joined website string is split.
+          const links = Array.isArray(value) ? value : String(value).split(";");
+          value = deduplicateWebsites(links).join(", ");
+        } else if (Array.isArray(value)) {
           value = value.join(";");
         }
 
@@ -104,13 +109,6 @@ function generateCSV(contacts, fields) {
             .split(";")
             .map((p) => p.trim())  // Just trim whitespace, no quotes
             .join(", ");  // Use comma + space instead of semicolon
-        }
-
-        if (field === "websites" && value) {
-          // Deduplicate websites for CSV
-          const websitesArray = Array.isArray(value) ? value : value.split(";");
-          const uniqueWebsites = deduplicateWebsites(websitesArray);
-          value = uniqueWebsites.join(", ");
         }
 
         // Add placeholders for empty fields

@@ -13,7 +13,7 @@ const ScanActivity = require("../models/ScanActivity");
 const Card = require("../models/Card");
 const llmLogger = require("../utils/llmLogger");
 const claudeCardService = require("../services/claudeCardService");
-const { websiteId } = require("../utils/websiteId");
+const { websiteId, deduplicateWebsites } = require("../utils/websiteId");
 
 const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const visionClient = new vision.ImageAnnotatorClient({
@@ -362,86 +362,68 @@ function normalizeWebsite(url) {
 }
 
 function extractWebsites(text) {
+  // Each pattern yields the link text and where it sits in the OCR text. Links
+  // capture the whole host (with subdomains), path and query.
+  const TLDS = "com|org|net|edu|gov|mil|int|co\\.uk|co\\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn|app|tech|online|site|store|shop|blog|news|pro|club|agency|solutions|services|consulting|group|company|corp|ltd|inc";
   const websitePatterns = [
-    // Standard URLs with protocol
-    /https?:\/\/(?:www\.)?[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:[a-zA-Z]{2,}|[a-zA-Z]{2,}\.[a-zA-Z]{2,})(?:\/[^\s]*)*/gi,
-    
-    // URLs without protocol but with www
-    /www\.[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:com|org|net|edu|gov|mil|int|co\.uk|co\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn)(?:\/[^\s]*)*/gi,
-    
-    // Domain names without www (more comprehensive TLD list)
-    /\b[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.(?:com|org|net|edu|gov|mil|int|co\.uk|co\.in|in|co|biz|info|ai|io|ly|me|us|ca|de|fr|it|jp|kr|cn|app|tech|online|site|store|shop|blog|news|pro|club|agency|solutions|services|consulting|group|company|corp|ltd|inc)\b/gi,
-    
-    // Common patterns found on business cards
-    /(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi,
-    
-    // Email domain extraction (sometimes companies use their website domain in email)
-    /(?:@)([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi
+    // Links with a scheme
+    { regex: /https?:\/\/[^\s<>"']+/gi },
+    // Links starting with www.
+    { regex: /\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:[/?#][^\s<>"']*)?/gi },
+    // Bare domains (with subdomains) on a known TLD, with an optional path
+    { regex: new RegExp(`\\b(?:[a-zA-Z0-9][a-zA-Z0-9-]*\\.)+(?:${TLDS})\\b(?:[/?#][^\\s<>"']*)?`, "gi") },
+    // "Website: acme.in" style labels
+    { regex: /(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi, group: 1 },
+    // Email domains (companies often use their website domain for email)
+    { regex: /@([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/gi, group: 1 },
   ];
-  
-  const websites = [];
-  
-  websitePatterns.forEach((pattern, index) => {
-    const matches = text.match(pattern) || [];
-    
-    matches.forEach(match => {
-      let website = match;
-      
-      // For email domain pattern, extract just the domain
-      if (index === 4) { // Email domain pattern
-        const domainMatch = match.match(/@([^@\s]+)/);
-        if (domainMatch) {
-          website = domainMatch[1];
-        }
-      }
-      
-      // For website: prefix pattern, extract just the URL
-      if (index === 3) { // Website prefix pattern
-        const urlMatch = match.match(/(?:website|web|url|site)[:\s]*([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z]{2,})/i);
-        if (urlMatch) {
-          website = urlMatch[1];
-        }
-      }
-      
-      websites.push(website);
+
+  const found = [];
+  for (const { regex, group } of websitePatterns) {
+    for (const match of text.matchAll(regex)) {
+      let link = group ? match[group] : match[0];
+      const start = match.index + (group ? match[0].lastIndexOf(link) : 0);
+      // Sentence punctuation after a link isn't part of it
+      link = link.replace(/[.,;:!?)\]}'"]+$/, "");
+      found.push({ link, start, end: start + link.length });
+    }
+  }
+
+  // Keep the full link: drop shorter matches that sit inside a longer one (the
+  // "www." or bare-domain part of http://www.acme.in/contact)
+  const links = found
+    .filter((a) => !found.some((b) => b.start <= a.start && a.end <= b.end && b.end - b.start > a.end - a.start))
+    .sort((a, b) => a.start - b.start)
+    .map((f) => f.link.trim())
+    .filter((w) => {
+      const lower = w.toLowerCase();
+      // Skip generic domains, and anything that clearly isn't a website
+      if (GENERIC_DOMAINS.some((g) => lower.includes(g))) return false;
+      return w.length >= 4 && w.includes(".") && !w.includes(" ");
     });
-  });
-  
-  // Clean and filter websites
-  return [...new Set(websites
-    .map(w => w.trim().toLowerCase())
-    .filter(w => {
-      // Skip generic domains
-      if (GENERIC_DOMAINS.some(g => w.includes(g))) return false;
-      
-      // Skip if it's clearly not a website
-      if (w.length < 4) return false;
-      
-      // Must contain a dot
-      if (!w.includes('.')) return false;
-      
-      // Skip if it contains spaces (likely not a website)
-      if (w.includes(' ')) return false;
-      
+
+  return normalizeWebsiteList(links).filter((w) => {
+    try {
+      new URL(w);
       return true;
-    })
-    .map(normalizeWebsite)
-    .filter(w => {
-      if (!w) return false;
-      try {
-        new URL(w);
-        return true;
-      } catch {
-        // If URL constructor fails, try adding common protocols
-        try {
-          new URL('https://' + w.replace(/^https?:\/\//, ''));
-          return true;
-        } catch {
-          return false;
-        }
-      }
-    })
-  )];
+    } catch {
+      return false;
+    }
+  });
+}
+
+// Normalize a card's website links and drop duplicates (see utils/websiteId). A
+// link written without a scheme is dropped when the same link also appears with
+// one, so a printed http:// link doesn't gain an invented https:// twin.
+function normalizeWebsiteList(rawUrls) {
+  const links = ensureArray(rawUrls)
+    .map((raw) => ({ url: normalizeWebsite(String(raw || "")), hasScheme: /^\s*https?:\/\//i.test(String(raw || "")) }))
+    .filter((link) => link.url);
+  const withoutScheme = (url) => url.replace(/^https?:\/\//i, "");
+  const schemed = new Set(links.filter((link) => link.hasScheme).map((link) => withoutScheme(link.url)));
+  return deduplicateWebsites(
+    links.filter((link) => link.hasScheme || !schemed.has(withoutScheme(link.url))).map((link) => link.url)
+  );
 }
 
 // ---------- Enhanced Name Extraction ----------
@@ -1080,9 +1062,7 @@ function normalizeCard(r, fallback, index) {
     ...ensureArray(r.websites || []),
     ...ensureArray(fallback.websites || [])
   ];
-  const uniqueWebsites = [...new Set(allWebsites)]
-    .map(normalizeWebsite)
-    .filter(Boolean);
+  const uniqueWebsites = normalizeWebsiteList(allWebsites);
 
   return {
     cardId: uuidv4(),
@@ -1109,7 +1089,7 @@ function fallbackParse(c, index) {
     company,
     phones: expandPhoneVariants(ensureArray(c.phones)),
     emails: ensureArray(c.emails),
-    websites: ensureArray(c.websites).map(normalizeWebsite).filter(Boolean),
+    websites: normalizeWebsiteList(c.websites),
     address: cleanAddress(fallbackAddressFromText(c.text)),
     gptSource: "fallback",
     confidence: 0,
@@ -1119,7 +1099,7 @@ function fallbackParse(c, index) {
 // ---------- Claude Engine: read card photos directly ----------
 function normalizeClaudeCard(r) {
   const emails = ensureArray(r.emails).map((e) => e.trim()).filter(Boolean);
-  const websites = [...new Set(ensureArray(r.websites).map(normalizeWebsite).filter(Boolean))];
+  const websites = normalizeWebsiteList(r.websites);
 
   return {
     cardId: uuidv4(),
